@@ -9,13 +9,16 @@ enum PurchaseHistory {
     static let tripWindow: TimeInterval = 2 * 3600
 
     struct Trip: Identifiable {
-        var id: Date { round ?? start }
+        var id: Date { rounds.first ?? start }
         var start: Date
         var end: Date
         var purchases: [Purchase]
-        /// Rundans starttid, nil för äldre köp.
-        var round: Date? = nil
+        /// Rundornas starttider (flera om två telefoner startade samtidigt), tomt för äldre köp.
+        var rounds: [Date] = []
     }
+
+    /// Rundor som startats inom en kvart från varandra (t.ex. på två telefoner) räknas som en.
+    static let sameRound: TimeInterval = 15 * 60
 
     struct Frequent: Identifiable {
         var id: String { key }
@@ -29,15 +32,22 @@ enum PurchaseHistory {
     /// Nyaste tillfället först.
     static func trips(_ purchases: [Purchase]) -> [Trip] {
         var trips: [Trip] = []
+        // Varje rundas starttid → den första rundan i dess grupp.
+        var canonical: [Date: Date] = [:]
+        var groupStart: Date?
+        for r in Set(purchases.compactMap(\.round)).sorted() {
+            if let g = groupStart, r.timeIntervalSince(g) <= sameRound { canonical[r] = g } else { groupStart = r; canonical[r] = r }
+        }
         var rounds: [Date: Trip] = [:]
         for p in purchases.sorted(by: { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }) {
             guard let d = p.date else { continue }
-            if let r = p.round {
-                if var t = rounds[r] {
+            if let r = p.round, let key = canonical[r] {
+                if var t = rounds[key] {
                     t.purchases.append(p); t.start = min(t.start, d); t.end = max(t.end, d)
-                    rounds[r] = t
+                    if !t.rounds.contains(r) { t.rounds.append(r) }
+                    rounds[key] = t
                 } else {
-                    rounds[r] = Trip(start: d, end: d, purchases: [p], round: r)
+                    rounds[key] = Trip(start: d, end: d, purchases: [p], rounds: [r])
                 }
                 continue
             }
@@ -255,9 +265,9 @@ private struct TripDetailView: View {
 
     init(household: Household, trip: PurchaseHistory.Trip) {
         self.start = trip.start
-        let pred = trip.round.map {
-            NSPredicate(format: "household == %@ AND round == %@", household, $0 as NSDate)
-        } ?? NSPredicate(format: "household == %@ AND round == nil AND date >= %@ AND date <= %@", household,
+        let pred = !trip.rounds.isEmpty
+            ? NSPredicate(format: "household == %@ AND round IN %@", household, trip.rounds.map { $0 as NSDate })
+            : NSPredicate(format: "household == %@ AND round == nil AND date >= %@ AND date <= %@", household,
                          trip.start as NSDate, trip.start.addingTimeInterval(PurchaseHistory.tripWindow) as NSDate)
         _purchases = FetchRequest(sortDescriptors: [NSSortDescriptor(key: "date", ascending: true)], predicate: pred)
     }

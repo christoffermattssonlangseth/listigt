@@ -138,6 +138,7 @@ final class AppModel: ObservableObject {
 
         save()
         let active = shared.first ?? mine.first
+        if let active { mergeDuplicateItems(in: active) }
         if household != active {
             household = active
             addDueBaseItems()
@@ -257,10 +258,38 @@ final class AppModel: ObservableObject {
         return n
     }
 
-    /// Avslutar en runda som pågått längre än två timmar.
+    /// Avslutar en runda som pågått längre än två timmar. Utan runda rensas
+    /// det som legat avbockat i korgen mer än ett dygn.
     func checkRound() {
-        guard let s = household?.roundStart, Date().timeIntervalSince(s) > PurchaseHistory.tripWindow else { return }
-        endRound()
+        guard let h = household else { return }
+        if let s = h.roundStart {
+            if Date().timeIntervalSince(s) > PurchaseHistory.tripWindow { endRound() }
+            return
+        }
+        let dayAgo = Date().addingTimeInterval(-24 * 3600)
+        let stale = (h.items ?? []).filter { $0.checked && !$0.isDeleted && ($0.checkedAt ?? .distantPast) < dayAgo }
+        if !stale.isEmpty { delete(Array(stale)) }
+    }
+
+    /// Två telefoner kan lägga till samma vara innan de hunnit synka (t.ex. basvarorna på måndag).
+    /// Slår ihop oavbockade dubbletter. Alla telefoner behåller samma post (lägst CloudKit-id),
+    /// så de tar inte bort varandras.
+    private func mergeDuplicateItems(in h: Household) {
+        let open = (h.items ?? []).filter { !$0.checked && !$0.isDeleted }
+        let groups = Dictionary(grouping: open) { ($0.name ?? "").trimmingCharacters(in: .whitespaces).lowercased() }
+        var changed = false
+        for (_, dups) in groups where dups.count > 1 {
+            let ids = dups.map { persistence.container.recordID(for: $0.objectID)?.recordName }
+            guard !ids.contains(where: { $0 == nil }) else { continue }   // inte uppladdad än – vänta
+            let sorted = zip(dups, ids).sorted { $0.1! < $1.1! }.map(\.0)
+            let keep = sorted[0]
+            for d in sorted.dropFirst() {
+                if d.quantity.amount > keep.quantity.amount && d.quantity.unit == keep.quantity.unit { keep.quantity = d.quantity }
+                ctx.delete(d)
+            }
+            changed = true
+        }
+        if changed { save() }
     }
 
     /// Avbockning ångrad: ta bort den senaste registreringen av varan (inom samma tillfälle).
