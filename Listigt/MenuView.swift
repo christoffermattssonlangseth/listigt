@@ -13,6 +13,9 @@ struct MenuView: View {
     @AppStorage("menu.vegetarian") private var vegetarian = false
     /// "" = alla butiker, annars en kedjas rawValue.
     @AppStorage("menu.chain") private var chainRaw = ""
+    /// Har hemma – använd gärna, en vara per rad.
+    @AppStorage("menu.use") private var useRaw = ""
+    @State private var newUse = ""
 
     @State private var showSettings = false
     @State private var working = false
@@ -29,8 +32,43 @@ struct MenuView: View {
     private var chain: Chain? { Chain(rawValue: chainRaw) }
     private var offers: [Offer] { MenuPlanner.foodOffers(from: chain) }
 
+    private var useItems: [String] { useRaw.split(separator: "\n").map(String.init) }
+
     private var request: MenuRequest {
-        MenuRequest(people: people, days: days, dishes: min(dishCount, days), quick: quick, vegetarian: vegetarian)
+        MenuRequest(people: people, days: days, dishes: min(dishCount, days), quick: quick, vegetarian: vegetarian,
+                    use: useItems)
+    }
+
+    private func addUse() {
+        let n = newUse.trimmingCharacters(in: .whitespacesAndNewlines)
+        newUse = ""
+        guard !n.isEmpty, !useItems.contains(where: { $0.caseInsensitiveCompare(n) == .orderedSame }) else { return }
+        useRaw = (useItems + [n.prefix(1).uppercased() + n.dropFirst()]).joined(separator: "\n")
+    }
+
+    private func removeUse(_ name: String) {
+        useRaw = useItems.filter { $0 != name }.joined(separator: "\n")
+    }
+
+    private var useSection: some View {
+        Section {
+            ForEach(useItems, id: \.self) { u in
+                HStack {
+                    Label(u, systemImage: "house")
+                    Spacer()
+                    Button { removeUse(u) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Ta bort \(u)")
+                }
+            }
+            TextField("Lägg till, t.ex. kyckling eller ris", text: $newUse)
+                .submitLabel(.done)
+                .onSubmit(addUse)
+        } header: {
+            Text("Har hemma – använd gärna")
+        } footer: {
+            Text("Menyn väljer i första hand recept med de här varorna, och de läggs inte på inköpslistan.")
+        }
     }
 
     var body: some View {
@@ -79,7 +117,7 @@ struct MenuView: View {
                     await generate()
                     for d in dishes {
                         log("RÄTT \(d.title ?? "") – \(d.days) d, \(d.servings) port, \(d.minutes) min")
-                        for i in d.ingredients { log("   \(i.name) | \(i.amountText)\(i.pantry ? " [skafferi]" : "")\(i.offer.isEmpty ? "" : " 🏷️ " + i.offer)") }
+                        for i in d.ingredients { log("   \(i.name) | \(i.amountText)\(i.atHome ? " 🏠" : "")\(i.pantry ? " [skafferi]" : "")\(i.offer.isEmpty ? "" : " 🏷️ " + i.offer)") }
                     }
                 }
                 #endif
@@ -115,6 +153,7 @@ struct MenuView: View {
                     Text("Välj en \(chain.title)-butik under Erbjudanden först.")
                 }
             }
+            useSection
             Section("Önskemål") {
                 Toggle("Snabba rätter (max 30 min)", isOn: $quick)
                 Toggle("Vegetariskt", isOn: $vegetarian)
@@ -240,6 +279,9 @@ private struct DishRow: View {
                     Text(info).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 HStack(spacing: 10) {
+                    if let h = dish.homeNames.first {
+                        Label(dish.homeNames.count > 1 ? "\(h) m.fl." : h, systemImage: "house.fill").foregroundStyle(.orange)
+                    }
                     if dish.offerCount > 0 {
                         Label("\(dish.offerCount) på erbjudande", systemImage: "tag.fill").foregroundStyle(.green)
                     }
@@ -286,8 +328,10 @@ private struct DishDetail: View {
                     ForEach(dish.ingredients, id: \.self) { ing in
                         HStack(alignment: .firstTextBaseline) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(ing.name).foregroundStyle(ing.pantry ? .secondary : .primary)
-                                if !ing.offer.isEmpty {
+                                Text(ing.name).foregroundStyle(ing.pantry || ing.atHome ? .secondary : .primary)
+                                if ing.atHome {
+                                    Text("🏠 Har hemma").font(.caption).foregroundStyle(.orange)
+                                } else if !ing.offer.isEmpty {
                                     Text("🏷️ \(ing.offer)").font(.caption).foregroundStyle(.green)
                                 }
                             }

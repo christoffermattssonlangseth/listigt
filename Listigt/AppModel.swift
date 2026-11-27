@@ -25,13 +25,17 @@ final class AppModel: ObservableObject {
             Task { @MainActor in self?.refresh() }
         }
         refresh()
-        removeFinishedTripItems()
+        checkRound()
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-demo"), (household?.items ?? []).isEmpty {
             ["Mjölk", "Bröd", "Ägg", "Smör"].forEach { addBase($0) }
             addItem("Bananer"); addItem("Bananer")
             addItem("Kaffe", ean: "7310050001234")
             if let it = household?.items?.first(where: { $0.name == "Ägg" }) { toggle(it) }
+        }
+        if ProcessInfo.processInfo.arguments.contains("-startRound") {
+            startRound()
+            log("Runda: \(String(describing: activeRound)), köp: \((household?.purchases ?? []).map { "\($0.name ?? "") \($0.round != nil)" })")
         }
         if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-openItem") {
             addItem(ProcessInfo.processInfo.arguments[i + 1])
@@ -84,13 +88,14 @@ final class AppModel: ObservableObject {
             for b in h.baseItems ?? [] {
                 switch b.name {
                 case "Smör": b.intervalDays = 14; b.lastAdded = Date().addingTimeInterval(-20 * day)
-                case "Ägg": b.intervalDays = 7; b.lastAdded = Date().addingTimeInterval(-2 * day)
+                case "Ägg": b.intervalDays = 14; b.lastAdded = Date().addingTimeInterval(-13 * day)
                 default: break
                 }
             }
             (h.items ?? []).filter { $0.name == "Smör" || $0.name == "Ägg" }.forEach(ctx.delete)
             save()
-            addDueBaseItems()
+            UserDefaults.standard.removeObject(forKey: "baseItems.lastWeeklyRun")
+            log("Veckokörning: \(addDueBaseItems()) basvaror tillagda")
         }
         #endif
     }
@@ -198,20 +203,64 @@ final class AppModel: ObservableObject {
     func toggle(_ item: ShopItem) {
         item.checked.toggle()
         item.checkedAt = item.checked ? Date() : nil
-        if item.checked { recordPurchase(of: item) } else { undoPurchase(of: item) }
+        // Bara avbockningar under en pågående runda räknas som köp.
+        if let r = activeRound {
+            if item.checked { recordPurchase(of: item, round: r) } else { undoPurchase(of: item) }
+        }
         save()
     }
 
     // MARK: Köphistorik
 
-    private func recordPurchase(of item: ShopItem) {
+    private func recordPurchase(of item: ShopItem, round: Date, date: Date = Date()) {
         guard let h = household else { return }
         let p = ctx.insert(Purchase.self, into: h.objectID.persistentStore)
         p.name = item.name
         p.ean = item.ean
         p.quantity = item.quantity
-        p.date = Date()
+        p.date = date
+        p.round = round
         p.household = h
+    }
+
+    // MARK: Handlingsrunda
+
+    /// Starttid för pågående runda, nil om ingen pågår (eller den gått ut).
+    var activeRound: Date? {
+        guard let s = household?.roundStart, Date().timeIntervalSince(s) <= PurchaseHistory.tripWindow else { return nil }
+        return s
+    }
+
+    /// Startar en runda. Det som bockats av de senaste två timmarna räknas med (om man glömt starta).
+    func startRound() {
+        guard let h = household, activeRound == nil else { return }
+        let now = Date()
+        h.roundStart = now
+        let cutoff = now.addingTimeInterval(-PurchaseHistory.tripWindow)
+        for it in h.items ?? [] where it.checked && !it.isDeleted {
+            guard let at = it.checkedAt, at > cutoff else { continue }
+            let recorded = (h.purchases ?? []).contains { same($0.name, it.name) && ($0.date ?? .distantPast) >= at }
+            if !recorded { recordPurchase(of: it, round: now, date: at) }
+        }
+        save()
+    }
+
+    /// Avslutar rundan: avbockat försvinner från listan, köpen finns kvar i historiken.
+    /// Returnerar antal köpta varor.
+    @discardableResult
+    func endRound() -> Int {
+        guard let h = household, let r = h.roundStart else { return 0 }
+        let n = (h.purchases ?? []).filter { $0.round == r }.count
+        h.roundStart = nil
+        (h.items ?? []).filter(\.checked).forEach(ctx.delete)
+        save()
+        return n
+    }
+
+    /// Avslutar en runda som pågått längre än två timmar.
+    func checkRound() {
+        guard let s = household?.roundStart, Date().timeIntervalSince(s) > PurchaseHistory.tripWindow else { return }
+        endRound()
     }
 
     /// Avbockning ångrad: ta bort den senaste registreringen av varan (inom samma tillfälle).
@@ -259,7 +308,7 @@ final class AppModel: ObservableObject {
     func addIngredients(of dishes: [MenuDish], includePantry: Bool = false) -> Int {
         var n = 0
         for d in dishes {
-            for ing in d.ingredients where includePantry || !ing.pantry {
+            for ing in d.ingredients where !ing.atHome && (includePantry || !ing.pantry) {
                 addItem(ing.name, quantity: ing.quantity)
                 n += 1
             }
@@ -310,25 +359,6 @@ final class AppModel: ObservableObject {
     }
     func delete(_ items: [ShopItem]) { items.forEach(ctx.delete); save() }
 
-    /// Tar bort avbockade varor vars köptillfälle är slut (två timmar efter tillfällets första avbockning).
-    func removeFinishedTripItems(now: Date = Date()) {
-        guard let h = household else { return }
-        let checked = (h.items ?? []).filter { $0.checked && !$0.isDeleted }
-        guard !checked.isEmpty else { return }
-        let starts = PurchaseHistory.trips(Array(h.purchases ?? [])).map(\.start)   // nyaste först
-        let window = PurchaseHistory.tripWindow
-        let done = checked.filter { it in
-            guard let at = it.checkedAt else {
-                // Avbockad innan tiden sparades: städa när inget tillfälle pågår.
-                return starts.first.map { now.timeIntervalSince($0) > window } ?? true
-            }
-            let start = starts.first { $0 <= at && at.timeIntervalSince($0) <= window } ?? at
-            return now.timeIntervalSince(start) > window
-        }
-        guard !done.isEmpty else { return }
-        delete(Array(done))
-    }
-
     func clearChecked() {
         delete((household?.items ?? []).filter(\.checked))
     }
@@ -345,11 +375,12 @@ final class AppModel: ObservableObject {
 
     /// Lägger basvarorna på listan. Varor med intervall tas bara med när det är dags;
     /// står varan redan på listan räknas det som en gång (intervallet börjar om).
-    private func addMissingBase(to h: Household, from bases: [BaseItem], now: Date = Date()) -> Int {
+    /// `dueBy`: varor som blir aktuella senast då tas med (standard: nu).
+    private func addMissingBase(to h: Household, from bases: [BaseItem], now: Date = Date(), dueBy: Date? = nil) -> Int {
         let open = (h.items ?? []).filter { !$0.checked && !$0.isDeleted }
         var added = 0
         for (i, b) in bases.sorted(by: { ($0.name ?? "") < ($1.name ?? "") }).enumerated()
-        where Schedule.isDue(b, now: now) {
+        where Schedule.isDue(b, now: dueBy ?? now) {
             b.lastAdded = now
             if open.contains(where: { matches($0.name, $0.ean, b.name ?? "", b.ean) }) { continue }
             let it = ctx.insert(ShopItem.self, into: h.objectID.persistentStore)
@@ -365,14 +396,20 @@ final class AppModel: ObservableObject {
         return added
     }
 
-    /// Lägger automatiskt till basvaror med intervall som har blivit aktuella.
+    /// Lägger basvaror med intervall i listan en gång i veckan: första gången appen öppnas
+    /// på eller efter måndag kommer allt som blir aktuellt under veckan med.
     /// Körs när appen startar eller kommer till förgrunden.
     @discardableResult
-    func addDueBaseItems() -> Int {
+    func addDueBaseItems(now: Date = Date()) -> Int {
         guard let h = household else { return 0 }
-        let due = (h.baseItems ?? []).filter { $0.intervalDays > 0 && Schedule.isDue($0, now: Date()) }
+        let monday = Schedule.weekStart(now)
+        let key = "baseItems.lastWeeklyRun"
+        if let last = UserDefaults.standard.object(forKey: key) as? Date, last >= monday { return 0 }
+        UserDefaults.standard.set(monday, forKey: key)
+        let horizon = Calendar.current.date(byAdding: .day, value: 7, to: monday)!.addingTimeInterval(-1)
+        let due = (h.baseItems ?? []).filter { $0.intervalDays > 0 && Schedule.isDue($0, now: horizon) }
         guard !due.isEmpty else { return 0 }
-        let n = addMissingBase(to: h, from: Array(due))
+        let n = addMissingBase(to: h, from: Array(due), now: now, dueBy: horizon)
         save()
         return n
     }
@@ -639,22 +676,32 @@ enum Schedule {
         return cal.date(byAdding: .day, value: Int(b.intervalDays), to: cal.startOfDay(for: last))
     }
 
+    /// Måndagen (kl. 00) i veckan som `d` ligger i.
+    static func weekStart(_ d: Date) -> Date {
+        var cal = Calendar(identifier: .iso8601)
+        cal.timeZone = .current
+        return cal.dateInterval(of: .weekOfYear, for: d)?.start ?? Calendar.current.startOfDay(for: d)
+    }
+
     static func isDue(_ b: BaseItem, now: Date) -> Bool {
         guard b.intervalDays > 0 else { return true }
         guard let next = nextDate(b) else { return true }
         return now >= next
     }
 
-    /// "idag", "imorgon", "om 5 dagar", "om 3 veckor"
+    /// Basvaror läggs på listan på måndagar: "nästa gång: på måndag", "nästa gång: mån 1 dec".
     static func describeNext(_ b: BaseItem, now: Date = Date()) -> String? {
         guard let next = nextDate(b) else { return nil }
         let cal = Calendar.current
-        let days = cal.dateComponents([.day], from: cal.startOfDay(for: now), to: next).day ?? 0
-        switch days {
-        case ..<1: return "nästa gång: idag"
-        case 1: return "nästa gång: imorgon"
-        case 2..<14: return "nästa gång: om \(days) dagar"
-        default: return "nästa gång: om \(days / 7) veckor"
+        let thisMonday = weekStart(now)
+        var monday = weekStart(next)
+        if monday <= thisMonday {
+            let last = UserDefaults.standard.object(forKey: "baseItems.lastWeeklyRun") as? Date
+            if last.map({ $0 < thisMonday }) ?? true { return "nästa gång: idag" }
+            monday = cal.date(byAdding: .day, value: 7, to: thisMonday)!
         }
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: now), to: monday).day ?? 0
+        if days < 7 { return "nästa gång: på måndag" }
+        return "nästa gång: mån " + monday.formatted(.dateTime.day().month(.abbreviated).locale(Locale(identifier: "sv_SE")))
     }
 }

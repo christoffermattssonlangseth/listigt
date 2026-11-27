@@ -32,7 +32,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
-                model.removeFinishedTripItems()
+                model.checkRound()
                 model.addDueBaseItems()
                 Task { await OfferStore.shared.refreshAll() }
             }
@@ -41,7 +41,7 @@ struct ContentView: View {
             // Städa även medan appen står öppen.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
-                model.removeFinishedTripItems()
+                model.checkRound()
             }
         }
         .alert("Något gick fel", isPresented: Binding(
@@ -123,7 +123,7 @@ struct ShoppingListView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var offerStore: OfferStore
     @FetchRequest private var items: FetchedResults<ShopItem>
-    let household: Household
+    @ObservedObject var household: Household
 
     @State private var text = ""
     @State private var scanning = false
@@ -198,17 +198,7 @@ struct ShoppingListView: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if !inCart.isEmpty && toBuy.isEmpty {
-                    Button {
-                        let n = model.newRound()
-                        show(n == 0 ? "Klart!" : "Ny runda – \(n) basvaror tillagda")
-                    } label: {
-                        Label("Ny inköpsrunda", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .padding()
-                }
+                TimelineView(.periodic(from: .now, by: 30)) { _ in roundBar }
             }
             .overlay(alignment: .bottom) { ToastView(text: toast) }
             #if DEBUG
@@ -241,6 +231,53 @@ struct ShoppingListView: View {
                     },
                     onDelete: {})
             }
+        }
+    }
+
+    // MARK: Handlingsrunda
+
+    @ViewBuilder
+    private var roundBar: some View {
+        let _ = household.roundStart   // beroende, så baren uppdateras när rundan synkas
+        let time = Date.FormatStyle(date: .omitted, time: .shortened).locale(Locale(identifier: "sv_SE"))
+        if let start = model.activeRound {
+            HStack(spacing: 12) {
+                Image(systemName: "cart.fill").foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Runda pågår").font(.subheadline.weight(.semibold))
+                    Text("Sedan \(start.formatted(time)) · avslutas \(start.addingTimeInterval(PurchaseHistory.tripWindow).formatted(time))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Avsluta") {
+                    let n = model.endRound()
+                    show(n == 0 ? "Rundan avslutad" : "Rundan sparad i historiken – \(n) \(n == 1 ? "vara" : "varor")")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal).padding(.vertical, 10)
+            .background(.bar)
+        } else if !inCart.isEmpty && toBuy.isEmpty {
+            Button {
+                let n = model.newRound()
+                show(n == 0 ? "Klart!" : "Ny runda – \(n) basvaror tillagda")
+            } label: {
+                Label("Ny inköpsrunda", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .padding()
+        } else if !toBuy.isEmpty {
+            Button {
+                model.startRound()
+                show("Runda startad – avbockat sparas i historiken")
+            } label: {
+                Label("Starta runda", systemImage: "cart")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .padding()
         }
     }
 

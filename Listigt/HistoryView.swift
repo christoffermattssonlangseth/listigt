@@ -4,14 +4,17 @@ import CoreData
 // MARK: - Köptillfällen och mest köpta, räknat ur avbockningarna
 
 enum PurchaseHistory {
-    /// Allt som bockas av inom två timmar från tillfällets första vara hör till samma köptillfälle.
+    /// En runda avslutas automatiskt efter två timmar. Äldre köp (från före rundorna)
+    /// grupperas på två timmar från tillfällets första vara.
     static let tripWindow: TimeInterval = 2 * 3600
 
     struct Trip: Identifiable {
-        var id: Date { start }
-        let start: Date
+        var id: Date { round ?? start }
+        var start: Date
         var end: Date
         var purchases: [Purchase]
+        /// Rundans starttid, nil för äldre köp.
+        var round: Date? = nil
     }
 
     struct Frequent: Identifiable {
@@ -26,8 +29,18 @@ enum PurchaseHistory {
     /// Nyaste tillfället först.
     static func trips(_ purchases: [Purchase]) -> [Trip] {
         var trips: [Trip] = []
+        var rounds: [Date: Trip] = [:]
         for p in purchases.sorted(by: { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }) {
             guard let d = p.date else { continue }
+            if let r = p.round {
+                if var t = rounds[r] {
+                    t.purchases.append(p); t.start = min(t.start, d); t.end = max(t.end, d)
+                    rounds[r] = t
+                } else {
+                    rounds[r] = Trip(start: d, end: d, purchases: [p], round: r)
+                }
+                continue
+            }
             if let last = trips.last, d.timeIntervalSince(last.start) <= tripWindow {
                 trips[trips.count - 1].purchases.append(p)
                 trips[trips.count - 1].end = d
@@ -35,7 +48,7 @@ enum PurchaseHistory {
                 trips.append(Trip(start: d, end: d, purchases: [p]))
             }
         }
-        return trips.reversed()
+        return (trips + rounds.values).sorted { $0.start > $1.start }
     }
 
     /// Varor sorterade efter hur många köptillfällen de varit med i.
@@ -74,7 +87,9 @@ enum PurchaseHistory {
 
 struct MyItemsView: View {
     let household: Household
-    @AppStorage("myItems.section") private var section = 0
+    /// Börjar alltid på Basvaror när appen startats.
+    /// (Startargumentet -myItems.section används bara för skärmdumpar.)
+    @State private var section = Int(UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["myItems.section"] as? String ?? "") ?? 0
 
     var body: some View {
         NavigationStack {
@@ -125,7 +140,7 @@ private struct FrequentView: View {
         List {
             if all.isEmpty {
                 Section {
-                    Text("Här visas det ni köper oftast. Varor räknas när de bockas av på inköpslistan – av alla som delar listan.")
+                    Text("Här visas det ni köper oftast. Varor räknas när de bockas av under en runda – av alla som delar listan.")
                         .foregroundStyle(.secondary)
                 }
             } else if others.isEmpty {
@@ -202,13 +217,13 @@ private struct HistoryView: View {
         List {
             if trips.isEmpty {
                 Section {
-                    Text("Varje gång ni handlar sparas här. Allt som bockas av inom två timmar räknas som samma köptillfälle.")
+                    Text("Varje runda ni handlar sparas här. Tryck på Starta runda på inköpslistan när ni börjar handla.")
                         .foregroundStyle(.secondary)
                 }
             }
             ForEach(trips) { t in
                 NavigationLink {
-                    TripDetailView(household: household, start: t.start)
+                    TripDetailView(household: household, trip: t)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(TripDetailView.title(t.start)).font(.body.weight(.medium))
@@ -238,12 +253,13 @@ private struct TripDetailView: View {
     let start: Date
     @State private var toast: String?
 
-    init(household: Household, start: Date) {
-        self.start = start
-        _purchases = FetchRequest(
-            sortDescriptors: [NSSortDescriptor(key: "date", ascending: true)],
-            predicate: NSPredicate(format: "household == %@ AND date >= %@ AND date <= %@", household,
-                                   start as NSDate, start.addingTimeInterval(PurchaseHistory.tripWindow) as NSDate))
+    init(household: Household, trip: PurchaseHistory.Trip) {
+        self.start = trip.start
+        let pred = trip.round.map {
+            NSPredicate(format: "household == %@ AND round == %@", household, $0 as NSDate)
+        } ?? NSPredicate(format: "household == %@ AND round == nil AND date >= %@ AND date <= %@", household,
+                         trip.start as NSDate, trip.start.addingTimeInterval(PurchaseHistory.tripWindow) as NSDate)
+        _purchases = FetchRequest(sortDescriptors: [NSSortDescriptor(key: "date", ascending: true)], predicate: pred)
     }
 
     static func title(_ d: Date) -> String {

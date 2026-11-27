@@ -13,6 +13,9 @@ struct MenuIngredient: Codable, Hashable {
     var offer: String
     /// Mängd som inte går att handla i, t.ex. "2 msk" eller "1 burk".
     var measure: String? = nil
+    /// Står bland "Har hemma – använd gärna": köps inte.
+    var home: Bool? = nil
+    var atHome: Bool { home == true }
 
     var quantity: Quantity? {
         guard amount > 0 else { return nil }
@@ -41,6 +44,8 @@ struct MenuRequest {
     var dishes: Int
     var quick: Bool
     var vegetarian: Bool
+    /// Varor man har hemma och vill att menyn använder.
+    var use: [String] = []
 }
 
 extension MenuDish {
@@ -53,6 +58,7 @@ extension MenuDish {
         set { stepsJSON = (try? JSONEncoder().encode(newValue)).flatMap { String(data: $0, encoding: .utf8) } }
     }
     var offerCount: Int { ingredients.filter { !$0.offer.isEmpty }.count }
+    var homeNames: [String] { ingredients.filter(\.atHome).map(\.name) }
 }
 
 // MARK: - ICA:s recept (samma inofficiella väg som erbjudandena)
@@ -127,7 +133,7 @@ enum MenuPlanner {
     /// Väljer `days.count` recept. `avoid` = recept-id som redan finns i menyn.
     @MainActor
     static func plan(_ req: MenuRequest, offers: [Offer], days: [Int], avoid: Set<Int> = []) async throws -> [PlannedDish] {
-        let terms = searchTerms(offers: offers, vegetarian: req.vegetarian)
+        let terms = searchTerms(offers: offers, vegetarian: req.vegetarian, use: req.use)
         log("Veckomeny: söker \(terms)")
 
         // 1. Sök recept för varje erbjudande (parallellt) och behåll middagsrätter.
@@ -162,31 +168,36 @@ enum MenuPlanner {
         let docs: [JSON]
         do { docs = try await ICARecipes.recipes(Array(candidateTerm.keys)) } catch { throw PlanError.network }
 
-        struct Scored { let doc: JSON; let id: Int; let term: String; let score: Double }
+        struct Scored { let doc: JSON; let id: Int; let term: String; let used: Int; let score: Double }
         let scored: [Scored] = docs.compactMap { d in
             guard let id = (d["id"] as? Int) ?? (d["_id"] as? Int), let term = candidateTerm[id] else { return nil }
             let names = ingredientRows(d).map { cleanName($0.str("ingredient") ?? "") }
                 .filter { !isPantry($0, unit: "") }
             let onOffer = Set(names.compactMap { n in offers.first { OfferMatcher.matches(item: n, offer: $0.name) }?.id })
+            let used = req.use.filter { u in names.contains { uses($0, u) } }.count
             let rating = d.obj("rating")?["averageRating"] as? Double ?? 3
-            return Scored(doc: d, id: id, term: term, score: Double(onOffer.count) * 2 + rating + Double.random(in: 0..<3))
+            return Scored(doc: d, id: id, term: term, used: used,
+                          score: Double(used) * 5 + Double(onOffer.count) * 2 + rating + Double.random(in: 0..<3))
         }
         .sorted { $0.score > $1.score }
 
         // 3. Välj de bästa, helst med olika huvudingrediens.
         var chosen: [Scored] = []
         var usedTerms = Set<String>(), usedTitles = Set<String>()
+        // Hemmavarorna ska användas, men inte i varenda rätt.
+        let homeCap = min(days.count, max(req.use.count, (days.count + 1) / 2))
         for pass in 0..<2 {
             for s in scored where chosen.count < days.count {
                 let title = (s.doc.str("title") ?? "").lowercased()
                 guard !usedTitles.contains(title), !chosen.contains(where: { $0.id == s.id }) else { continue }
                 if pass == 0 && usedTerms.contains(s.term) { continue }
+                if pass == 0 && s.used > 0 && chosen.filter({ $0.used > 0 }).count >= homeCap { continue }
                 chosen.append(s); usedTerms.insert(s.term); usedTitles.insert(title)
             }
         }
         guard !chosen.isEmpty else { throw PlanError.nothingFound }
 
-        return zip(chosen, days).map { s, d in dish(from: s.doc, id: s.id, people: req.people, days: d, offers: offers) }
+        return zip(chosen, days).map { s, d in dish(from: s.doc, id: s.id, people: req.people, days: d, offers: offers, use: req.use) }
     }
 
     // MARK: Sökord
@@ -207,7 +218,9 @@ enum MenuPlanner {
     }
 
     @MainActor
-    private static func searchTerms(offers: [Offer], vegetarian: Bool) -> [String] {
+    private static func searchTerms(offers: [Offer], vegetarian: Bool, use: [String]) -> [String] {
+        // Det man har hemma söks alltid, erbjudandena fyller på.
+        let home = use.map { $0.lowercased() }.map { vegetarian ? "vegetarisk \($0)" : $0 }
         var terms: [String] = []
         let wanted: Set<ItemCategory> = vegetarian ? [.frukt, .mejeri, .skafferi, .frys] : [.kott]
         for o in offers where wanted.contains(AppModel.shared.category(for: o.name))
@@ -217,7 +230,7 @@ enum MenuPlanner {
             if !terms.contains(q) { terms.append(q) }
             if terms.count >= 16 { break }
         }
-        terms = Array(terms.shuffled().prefix(10))
+        terms = home + terms.shuffled().filter { !home.contains($0) }.prefix(max(10 - home.count, 4))
         terms.append(vegetarian ? "vegetarisk middag" : "vardagsmiddag")
         return terms
     }
@@ -232,7 +245,7 @@ enum MenuPlanner {
         (d.arr("ingredientGroups").first?["portions"] as? Int) ?? Int(d.str("defaultPortions") ?? "") ?? 4
     }
 
-    private static func dish(from d: JSON, id: Int, people: Int, days: Int, offers: [Offer]) -> PlannedDish {
+    private static func dish(from d: JSON, id: Int, people: Int, days: Int, offers: [Offer], use: [String]) -> PlannedDish {
         let servings = people * days
         let factor = Double(servings) / Double(max(portions(d), 1))
         var seen = Set<String>()
@@ -255,7 +268,9 @@ enum MenuPlanner {
                     ing.measure = "\(Quantity.format(rounded(qty, unit: rawUnit))) \(rawUnit)"
                 }
             }
-            if let o = offers.first(where: { OfferMatcher.matches(item: name, offer: $0.name) }) {
+            if use.contains(where: { uses(name, $0) }) {
+                ing.home = true
+            } else if let o = offers.first(where: { OfferMatcher.matches(item: name, offer: $0.name) }) {
                 ing.offer = "\(o.chain.title): \(o.priceText)"
             }
             return ing
@@ -278,6 +293,20 @@ enum MenuPlanner {
         case "g", "ml": return x < 100 ? (x / 10).rounded(.up) * 10 : (x / 50).rounded(.up) * 50
         default: return (x * 2).rounded(.up) / 2
         }
+    }
+
+    /// Använder ingrediensen något man har hemma? "Kycklingfilé" ↔ "kyckling", "Gul lök" ↔ "lök".
+    static func uses(_ ingredient: String, _ wanted: String) -> Bool {
+        func words(_ s: String) -> [String] {
+            s.lowercased(with: Locale(identifier: "sv_SE")).split(whereSeparator: { !$0.isLetter }).map(String.init)
+        }
+        guard let head = words(wanted).last, head.count >= 3 else { return false }
+        // "kycklingbuljong" är inte kyckling.
+        let notIt = ["buljong", "fond", "korv", "grillkorv", "pålägg", "kryddmix"]
+        return words(ingredient).contains { w in
+            w == head || (head.count >= 4 && (w.hasSuffix(head)
+                || w.hasPrefix(head) && !notIt.contains { w.dropFirst(head.count).hasPrefix($0) }))
+        } || OfferMatcher.matches(item: ingredient, offer: wanted)
     }
 
     private static let pantryWords = [

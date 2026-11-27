@@ -18,6 +18,8 @@ final class Household: NSManagedObject {
     @NSManaged var categoryChoices: Set<CategoryChoice>?
     @NSManaged var purchases: Set<Purchase>?
     @NSManaged var menuDishes: Set<MenuDish>?
+    /// När pågående handlingsrunda startades (nil = ingen runda).
+    @NSManaged var roundStart: Date?
 }
 
 @objc(ShopItem)
@@ -106,6 +108,8 @@ final class Purchase: NSManagedObject, Identifiable {
     @NSManaged var amount: Double
     @NSManaged var unit: String?
     @NSManaged var date: Date?
+    /// Rundan köpet gjordes i (dess starttid). nil för köp från före rundorna.
+    @NSManaged var round: Date?
     @NSManaged var household: Household?
 }
 
@@ -189,6 +193,7 @@ enum Model {
         let (hDishes, dHouse) = link(household, "menuDishes", dish)
 
         household.properties = [attr("name", .stringAttributeType), attr("created", .dateAttributeType),
+                                attr("roundStart", .dateAttributeType),
                                 hItems, hBase, hEans, hChoices, hPurchases, hDishes]
         item.properties = [attr("name", .stringAttributeType), attr("qty", .integer64AttributeType, 1),
                            attr("ean", .stringAttributeType), attr("checked", .booleanAttributeType, false),
@@ -205,7 +210,7 @@ enum Model {
         choice.properties = [attr("key", .stringAttributeType), attr("category", .stringAttributeType), cHouse]
         purchase.properties = [attr("name", .stringAttributeType), attr("ean", .stringAttributeType),
                                attr("amount", .doubleAttributeType, 0.0), attr("unit", .stringAttributeType),
-                               attr("date", .dateAttributeType), pHouse]
+                               attr("date", .dateAttributeType), attr("round", .dateAttributeType), pHouse]
         dish.properties = [attr("title", .stringAttributeType), attr("info", .stringAttributeType),
                            attr("days", .integer64AttributeType, 1), attr("servings", .integer64AttributeType, 2),
                            attr("minutes", .integer64AttributeType, 0),
