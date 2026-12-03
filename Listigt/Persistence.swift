@@ -21,6 +21,9 @@ final class Household: NSManagedObject {
     @NSManaged var lists: Set<ShopList>?
     /// När pågående handlingsrunda startades (nil = ingen runda).
     @NSManaged var roundStart: Date?
+    /// Måndagen för veckan då basvarorna senast lades på listan. Ligger i hushållet
+    /// (inte per telefon) så att alla telefoner ser att veckans körning är gjord.
+    @NSManaged var weeklyRun: Date?
 }
 
 @objc(ShopItem)
@@ -211,7 +214,7 @@ enum Model {
         iList.name = "list"
 
         household.properties = [attr("name", .stringAttributeType), attr("created", .dateAttributeType),
-                                attr("roundStart", .dateAttributeType),
+                                attr("roundStart", .dateAttributeType), attr("weeklyRun", .dateAttributeType),
                                 hItems, hBase, hEans, hChoices, hPurchases, hDishes, hLists]
         item.properties = [attr("name", .stringAttributeType), attr("qty", .integer64AttributeType, 1),
                            attr("ean", .stringAttributeType), attr("checked", .booleanAttributeType, false),

@@ -99,6 +99,7 @@ final class AppModel: ObservableObject {
             }
             (h.items ?? []).filter { $0.name == "Smör" || $0.name == "Ägg" }.forEach(ctx.delete)
             save()
+            h.weeklyRun = nil
             UserDefaults.standard.removeObject(forKey: "baseItems.lastWeeklyRun")
             log("Veckokörning: \(addDueBaseItems()) basvaror tillagda")
         }
@@ -492,9 +493,10 @@ final class AppModel: ObservableObject {
     func addDueBaseItems(now: Date = Date()) -> Int {
         guard let h = household else { return 0 }
         let monday = Schedule.weekStart(now)
-        let key = "baseItems.lastWeeklyRun"
-        if let last = UserDefaults.standard.object(forKey: key) as? Date, last >= monday { return 0 }
-        UserDefaults.standard.set(monday, forKey: key)
+        if let last = Schedule.lastWeeklyRun(h), last >= monday { return 0 }
+        h.weeklyRun = monday
+        save()
+        log("Veckans basvaror körs för vecka från \(monday)")
         let horizon = Calendar.current.date(byAdding: .day, value: 7, to: monday)!.addingTimeInterval(-1)
         let due = (h.baseItems ?? []).filter { $0.intervalDays > 0 && Schedule.isDue($0, now: horizon) }
         guard !due.isEmpty else { return 0 }
@@ -765,6 +767,12 @@ enum Schedule {
         return cal.date(byAdding: .day, value: Int(b.intervalDays), to: cal.startOfDay(for: last))
     }
 
+    /// Senaste veckokörningen för hushållet. Före versionen där markeringen
+    /// synkas låg den per telefon; den används tills hushållet fått en egen.
+    static func lastWeeklyRun(_ h: Household) -> Date? {
+        h.weeklyRun ?? UserDefaults.standard.object(forKey: "baseItems.lastWeeklyRun") as? Date
+    }
+
     /// Måndagen (kl. 00) i veckan som `d` ligger i.
     static func weekStart(_ d: Date) -> Date {
         var cal = Calendar(identifier: .iso8601)
@@ -785,7 +793,7 @@ enum Schedule {
         let thisMonday = weekStart(now)
         var monday = weekStart(next)
         if monday <= thisMonday {
-            let last = UserDefaults.standard.object(forKey: "baseItems.lastWeeklyRun") as? Date
+            let last = b.household.flatMap(lastWeeklyRun)
             if last.map({ $0 < thisMonday }) ?? true { return "nästa gång: idag" }
             monday = cal.date(byAdding: .day, value: 7, to: thisMonday)!
         }
