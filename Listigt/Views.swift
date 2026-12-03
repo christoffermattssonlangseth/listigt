@@ -607,7 +607,19 @@ struct BaseListView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
-                if !bases.isEmpty { ToolbarItem(placement: .topBarTrailing) { EditButton() } }
+                if !bases.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            let n = model.addAllBase()
+                            show(n == 0 ? "Alla basvaror står redan på listan"
+                                        : "\(n) basvar\(n == 1 ? "a" : "or") lagd\(n == 1 ? "" : "a") på listan")
+                        } label: {
+                            Image(systemName: "cart.badge.plus")
+                        }
+                        .accessibilityLabel("Lägg alla basvaror på inköpslistan")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) { EditButton() }
+                }
             }
             .overlay(alignment: .bottom) { ToastView(text: toast) }
             .scanFlow(isScanning: $scanning, ean: $pendingEan, forBase: true) { e, ean in

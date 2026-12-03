@@ -402,6 +402,15 @@ final class AppModel: ObservableObject {
         return n
     }
 
+    /// Lägger alla basvaror som saknas på listan, oavsett intervall. Returnerar antal tillagda.
+    @discardableResult
+    func addAllBase() -> Int {
+        guard let h = household else { return 0 }
+        let n = addMissingBase(to: h, from: Array(h.baseItems ?? []), dueBy: .distantFuture)
+        save()
+        return n
+    }
+
     /// Lägger basvarorna på listan. Varor med intervall tas bara med när det är dags;
     /// står varan redan på listan räknas det som en gång (intervallet börjar om).
     /// `dueBy`: varor som blir aktuella senast då tas med (standard: nu).
