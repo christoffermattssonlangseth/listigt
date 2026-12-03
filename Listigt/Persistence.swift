@@ -18,6 +18,7 @@ final class Household: NSManagedObject {
     @NSManaged var categoryChoices: Set<CategoryChoice>?
     @NSManaged var purchases: Set<Purchase>?
     @NSManaged var menuDishes: Set<MenuDish>?
+    @NSManaged var lists: Set<ShopList>?
     /// När pågående handlingsrunda startades (nil = ingen runda).
     @NSManaged var roundStart: Date?
 }
@@ -35,6 +36,18 @@ final class ShopItem: NSManagedObject, Identifiable {
     /// Mängd för andra enheter än st (st ligger i qty för bakåtkompatibilitet).
     @NSManaged var amount: Double
     @NSManaged var unit: String?
+    @NSManaged var household: Household?
+    /// Extralistan varan står på (t.ex. kalas). nil = vardagslistan.
+    @NSManaged var list: ShopList?
+}
+
+/// En extra inköpslista vid sidan av vardagslistan, t.ex. till ett kalas.
+/// Varorna hänger även på hushållet så att de delas på samma sätt.
+@objc(ShopList)
+final class ShopList: NSManagedObject, Identifiable {
+    @NSManaged var name: String?
+    @NSManaged var created: Date?
+    @NSManaged var items: Set<ShopItem>?
     @NSManaged var household: Household?
 }
 
@@ -184,6 +197,7 @@ enum Model {
         let choice = entity("CategoryChoice")
         let purchase = entity("Purchase")
         let dish = entity("MenuDish")
+        let list = entity("ShopList")
 
         let (hItems, iHouse) = link(household, "items", item)
         let (hBase, bHouse) = link(household, "baseItems", base)
@@ -191,16 +205,20 @@ enum Model {
         let (hChoices, cHouse) = link(household, "categoryChoices", choice)
         let (hPurchases, pHouse) = link(household, "purchases", purchase)
         let (hDishes, dHouse) = link(household, "menuDishes", dish)
+        let (hLists, lHouse) = link(household, "lists", list)
+        // Lista → varor: att ta bort listan tar bort dess varor.
+        let (lItems, iList) = link(list, "items", item)
+        iList.name = "list"
 
         household.properties = [attr("name", .stringAttributeType), attr("created", .dateAttributeType),
                                 attr("roundStart", .dateAttributeType),
-                                hItems, hBase, hEans, hChoices, hPurchases, hDishes]
+                                hItems, hBase, hEans, hChoices, hPurchases, hDishes, hLists]
         item.properties = [attr("name", .stringAttributeType), attr("qty", .integer64AttributeType, 1),
                            attr("ean", .stringAttributeType), attr("checked", .booleanAttributeType, false),
                            attr("checkedAt", .dateAttributeType),
                            attr("fromBase", .booleanAttributeType, false), attr("created", .dateAttributeType),
                            attr("amount", .doubleAttributeType, 0.0), attr("unit", .stringAttributeType),
-                           iHouse]
+                           iHouse, iList]
         base.properties = [attr("name", .stringAttributeType), attr("ean", .stringAttributeType),
                            attr("created", .dateAttributeType),
                            attr("intervalDays", .integer64AttributeType, 0),
@@ -218,9 +236,10 @@ enum Model {
                            attr("order", .integer64AttributeType, 0), attr("created", .dateAttributeType),
                            attr("recipeId", .integer64AttributeType, 0), attr("url", .stringAttributeType),
                            attr("imageURL", .stringAttributeType), dHouse]
+        list.properties = [attr("name", .stringAttributeType), attr("created", .dateAttributeType), lHouse, lItems]
 
         let model = NSManagedObjectModel()
-        model.entities = [household, item, base, ean, choice, purchase, dish]
+        model.entities = [household, item, base, ean, choice, purchase, dish, list]
         return model
     }()
 }

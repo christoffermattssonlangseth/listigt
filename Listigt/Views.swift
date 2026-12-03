@@ -130,6 +130,12 @@ struct ShoppingListView: View {
     @State private var pendingEan: String?
     @State private var toast: String?
     @State private var draft: Draft?
+    /// Vald extralista; nil = vardagslistan (som alltid är förvald när appen öppnas).
+    @State private var selected: ShopList?
+    @State private var naming: ListNaming?
+    @State private var listName = ""
+    @State private var confirmDone = false
+    @FetchRequest private var lists: FetchedResults<ShopList>
 
     init(household: Household) {
         self.household = household
@@ -138,10 +144,20 @@ struct ShoppingListView: View {
                               NSSortDescriptor(key: "name", ascending: true)],
             predicate: NSPredicate(format: "household == %@", household),
             animation: .default)
+        _lists = FetchRequest(
+            sortDescriptors: [NSSortDescriptor(key: "created", ascending: true)],
+            predicate: NSPredicate(format: "household == %@", household),
+            animation: .default)
     }
 
-    private var toBuy: [ShopItem] { items.filter { !$0.checked } }
-    private var inCart: [ShopItem] { items.filter(\.checked) }
+    /// Den visade extralistan, om den fortfarande finns (kan ha tagits bort på en annan telefon).
+    private var current: ShopList? {
+        guard let s = selected, !s.isDeleted, lists.contains(s) else { return nil }
+        return s
+    }
+    private var shown: [ShopItem] { items.filter { $0.list == current } }
+    private var toBuy: [ShopItem] { shown.filter { !$0.checked } }
+    private var inCart: [ShopItem] { shown.filter(\.checked) }
 
     private var suggestions: [String] {
         Array(Set((household.baseItems ?? []).compactMap(\.name) + (household.eanNames ?? []).compactMap(\.name)))
@@ -150,6 +166,12 @@ struct ShoppingListView: View {
     var body: some View {
         NavigationStack {
             List {
+                if !lists.isEmpty {
+                    listPicker
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listSectionSpacing(0)
+                }
                 Section {
                     AddRow(placeholder: "Lägg till vara…", text: $text, onSubmit: quickAdd,
                            onDetails: submit, onScan: { scanning = true }, suggestions: suggestions)
@@ -157,7 +179,8 @@ struct ShoppingListView: View {
 
                 if toBuy.isEmpty {
                     Section {
-                        Text(inCart.isEmpty ? "Listan är tom." : "Allt är i korgen! 🎉")
+                        Text(inCart.isEmpty ? (current == nil ? "Listan är tom." : "Inget på \(current?.name ?? "listan") än.")
+                                        : "Allt är i korgen! 🎉")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -175,27 +198,63 @@ struct ShoppingListView: View {
                     }
                 }
             }
-            .navigationTitle("Inköpslista")
+            .navigationTitle(current?.name ?? "Inköpslista")
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { ShareButton() }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button {
-                            let n = model.newRound()
-                            show(n == 0 ? "Alla basvaror finns redan på listan"
-                                        : "\(n) basvar\(n == 1 ? "a" : "or") tillagd\(n == 1 ? "" : "a")")
-                        } label: {
-                            Label("Ny inköpsrunda", systemImage: "arrow.clockwise")
+                        if let l = current {
+                            Button { listName = l.name ?? ""; naming = .rename(l) } label: {
+                                Label("Byt namn…", systemImage: "pencil")
+                            }
+                        } else {
+                            Button {
+                                let n = model.newRound()
+                                show(n == 0 ? "Alla basvaror finns redan på listan"
+                                            : "\(n) basvar\(n == 1 ? "a" : "or") tillagd\(n == 1 ? "" : "a")")
+                            } label: {
+                                Label("Ny inköpsrunda", systemImage: "arrow.clockwise")
+                            }
                         }
-                        Button(role: .destructive) { model.clearChecked() } label: {
+                        Button(role: .destructive) { model.clearChecked(in: current) } label: {
                             Label("Ta bort avbockade", systemImage: "checkmark.circle.badge.xmark")
                         }
                         .disabled(inCart.isEmpty)
+                        Divider()
+                        Button { listName = ""; naming = .new } label: {
+                            Label("Ny lista…", systemImage: "plus.rectangle.on.rectangle")
+                        }
+                        if current != nil {
+                            Button(role: .destructive) { confirmDone = true } label: {
+                                Label("Klar med listan", systemImage: "checkmark.rectangle.stack")
+                            }
+                        }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
                 }
+            }
+            .alert(naming?.title ?? "", isPresented: Binding(
+                get: { naming != nil }, set: { if !$0 { naming = nil } })) {
+                TextField("T.ex. Kalas", text: $listName)
+                Button("Avbryt", role: .cancel) {}
+                Button(naming?.saveLabel ?? "Spara") { saveListName() }
+            } message: {
+                if case .new = naming { Text("Vardagslistan påverkas inte. Det du bockar av här räknas inte i köphistoriken.") }
+            }
+            .confirmationDialog("Klar med \(current?.name ?? "listan")?", isPresented: $confirmDone,
+                                titleVisibility: .visible) {
+                Button("Ta bort listan", role: .destructive) {
+                    guard let l = current else { return }
+                    let name = l.name ?? "Listan"
+                    withAnimation { selected = nil }
+                    model.deleteList(l)
+                    show("\(name) borttagen")
+                }
+            } message: {
+                Text(toBuy.isEmpty ? "Listan och allt på den tas bort."
+                                   : "\(toBuy.count) \(toBuy.count == 1 ? "vara är" : "varor är") inte avbockade. Listan och allt på den tas bort.")
             }
             .safeAreaInset(edge: .bottom) {
                 TimelineView(.periodic(from: .now, by: 30)) { _ in roundBar }
@@ -203,6 +262,10 @@ struct ShoppingListView: View {
             .overlay(alignment: .bottom) { ToastView(text: toast) }
             #if DEBUG
             .task {
+                if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-openList"),
+                   i + 1 < ProcessInfo.processInfo.arguments.count {
+                    selected = lists.first { $0.name == ProcessInfo.processInfo.arguments[i + 1] }
+                }
                 if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-scanTest"),
                    i + 1 < ProcessInfo.processInfo.arguments.count {
                     try? await Task.sleep(for: .seconds(1))
@@ -210,8 +273,8 @@ struct ShoppingListView: View {
                 }
             }
             #endif
-            .scanFlow(isScanning: $scanning, ean: $pendingEan) { e, ean in
-                model.addItem(e.name, ean: ean, quantity: e.quantity)
+            .scanFlow(isScanning: $scanning, ean: $pendingEan, list: current) { e, ean in
+                model.addItem(e.name, ean: ean, quantity: e.quantity, list: current)
                 show("\(e.name) tillagd")
             }
             .sheet(item: $draft) { d in
@@ -219,19 +282,73 @@ struct ShoppingListView: View {
                     initial: d.edit,
                     saveLabel: "Lägg till",
                     showDelete: false,
-                    message: model.openItem(named: d.edit.name, ean: nil).map {
+                    message: model.openItem(named: d.edit.name, ean: nil, in: current).map {
                         "Står redan på listan (\($0.quantity.text)) – mängden läggs till."
                     },
                     categoryFor: { model.category(for: $0) },
                     offers: offerStore.matches(for: d.edit.name),
                     onSave: { e in
                         model.remember(category: e.category, for: e.name)
-                        model.addItem(e.name, quantity: e.quantity)
+                        model.addItem(e.name, quantity: e.quantity, list: current)
                         show("\(e.name) tillagd")
                     },
                     onDelete: {})
             }
         }
+    }
+
+    // MARK: Extralistor
+
+    private enum ListNaming {
+        case new, rename(ShopList)
+        var title: String { if case .new = self { "Ny lista" } else { "Byt namn" } }
+        var saveLabel: String { if case .new = self { "Skapa" } else { "Spara" } }
+    }
+
+    private var listPicker: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chip("Vardag", count: open(in: nil), isOn: current == nil) { selected = nil }
+                ForEach(lists) { l in
+                    chip(l.name ?? "Lista", count: open(in: l), isOn: current == l) { selected = l }
+                }
+            }
+            .padding(.horizontal, 4).padding(.vertical, 4)
+        }
+    }
+
+    private func open(in list: ShopList?) -> Int {
+        items.filter { $0.list == list && !$0.checked }.count
+    }
+
+    private func chip(_ title: String, count: Int, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button { withAnimation { action() } } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                if count > 0 { Text("\(count)").monospacedDigit().opacity(0.7) }
+            }
+            .font(.subheadline.weight(isOn ? .semibold : .regular))
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(isOn ? Color.accentColor : Color.secondary.opacity(0.12), in: Capsule())
+            .foregroundStyle(isOn ? Color.white : .primary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+
+    private func saveListName() {
+        switch naming {
+        case .new:
+            if let l = model.createList(named: listName) {
+                withAnimation { selected = l }
+                show("\(l.name ?? "Listan") skapad")
+            }
+        case .rename(let l):
+            model.rename(l, to: listName)
+        case nil:
+            break
+        }
+        naming = nil
     }
 
     // MARK: Handlingsrunda
@@ -257,6 +374,8 @@ struct ShoppingListView: View {
             }
             .padding(.horizontal).padding(.vertical, 10)
             .background(.bar)
+        } else if current != nil {
+            EmptyView()
         } else if !inCart.isEmpty && toBuy.isEmpty {
             Button {
                 let n = model.newRound()
@@ -297,7 +416,7 @@ struct ShoppingListView: View {
         guard !v.isEmpty else { return }
         if EAN.isValid(v) { pendingEan = v; return }
         let parsed = QuantityParser.parse(v)
-        model.addItem(parsed.name, quantity: parsed.quantity)
+        model.addItem(parsed.name, quantity: parsed.quantity, list: current)
     }
 
     private func show(_ msg: String) {

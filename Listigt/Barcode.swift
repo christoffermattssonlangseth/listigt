@@ -277,6 +277,8 @@ struct ScanFlow: ViewModifier {
     @Binding var ean: String?
     /// true för basvaror (visar "Hur ofta" i kortet)
     var forBase = false
+    /// Listan som "står redan på listan" kollas mot (nil = vardagslistan).
+    var list: ShopList? = nil
     let onConfirmed: (_ edit: ProductEdit, _ ean: String) -> Void
 
     @EnvironmentObject private var model: AppModel
@@ -328,7 +330,7 @@ struct ScanFlow: ViewModifier {
                 ? "Butikens egen kod för en vägd eller prismärkt vara. Skriv vad den heter – den känns igen nästa gång."
                 : "Streckkoden hittades inte. Skriv vad varan heter – den känns igen nästa gång."
         }
-        if !forBase, let existing = model.openItem(named: p.name, ean: p.ean) {
+        if !forBase, let existing = model.openItem(named: p.name, ean: p.ean, in: list) {
             return "Står redan på listan (\(existing.quantity.text)). Det du anger läggs till."
         }
         return nil
@@ -348,8 +350,8 @@ struct ScanFlow: ViewModifier {
 }
 
 extension View {
-    func scanFlow(isScanning: Binding<Bool>, ean: Binding<String?>, forBase: Bool = false,
+    func scanFlow(isScanning: Binding<Bool>, ean: Binding<String?>, forBase: Bool = false, list: ShopList? = nil,
                   onConfirmed: @escaping (ProductEdit, String) -> Void) -> some View {
-        modifier(ScanFlow(isScanning: isScanning, ean: ean, forBase: forBase, onConfirmed: onConfirmed))
+        modifier(ScanFlow(isScanning: isScanning, ean: ean, forBase: forBase, list: list, onConfirmed: onConfirmed))
     }
 }

@@ -66,6 +66,11 @@ final class AppModel: ObservableObject {
                             steps: ["Koka potatisen.", "Stek fiskpinnarna.", "Mosa potatisen med mjölk och smör."]),
             ])
         }
+        if ProcessInfo.processInfo.arguments.contains("-demoLists"), (household?.lists ?? []).isEmpty,
+           let l = createList(named: "Kalas") {
+            for n in ["Ballonger", "Tårta", "Saft", "Chips", "Servetter"] { addItem(n, list: l) }
+            addItem("Mjölk", list: l)   // samma namn som på vardagslistan – ska inte slås ihop
+        }
         if ProcessInfo.processInfo.arguments.contains("-demoHistory"), let h = household, (h.purchases ?? []).isEmpty {
             let day: TimeInterval = 86_400
             let trips: [(Double, [String])] = [
@@ -132,6 +137,7 @@ final class AppModel: ObservableObject {
         if UserDefaults.standard.bool(forKey: mergeKey), let target = shared.first, let own = mine.first {
             copyContents(from: own, to: target)
             own.items?.forEach(ctx.delete)
+            own.lists?.forEach(ctx.delete)
             own.baseItems?.forEach(ctx.delete)
             UserDefaults.standard.set(false, forKey: mergeKey)
         }
@@ -148,10 +154,18 @@ final class AppModel: ObservableObject {
 
     private func copyContents(from src: Household, to dst: Household) {
         let store = dst.objectID.persistentStore
-        for i in src.items ?? [] where !(dst.items ?? []).contains(where: { same($0.name, i.name) }) {
+        var listMap: [NSManagedObjectID: ShopList] = [:]
+        for l in src.lists ?? [] {
+            let n = (dst.lists ?? []).first { same($0.name, l.name) } ?? ctx.insert(ShopList.self, into: store)
+            n.name = l.name; n.created = n.created ?? l.created; n.household = dst
+            listMap[l.objectID] = n
+        }
+        for i in src.items ?? [] {
+            let list = i.list.flatMap { listMap[$0.objectID] }
+            if (dst.items ?? []).contains(where: { $0.list == list && same($0.name, i.name) }) { continue }
             let n = ctx.insert(ShopItem.self, into: store)
             n.name = i.name; n.quantity = i.quantity; n.ean = i.ean; n.checked = i.checked; n.checkedAt = i.checkedAt
-            n.fromBase = i.fromBase; n.created = i.created; n.household = dst
+            n.fromBase = i.fromBase; n.created = i.created; n.household = dst; n.list = list
         }
         for b in src.baseItems ?? [] where !(dst.baseItems ?? []).contains(where: { same($0.name, b.name) }) {
             let n = ctx.insert(BaseItem.self, into: store)
@@ -176,11 +190,17 @@ final class AppModel: ObservableObject {
 
     // MARK: Inköpslistan
 
-    func addItem(_ rawName: String, ean: String? = nil, quantity: Quantity? = nil) {
+    /// Varorna på en lista (nil = vardagslistan).
+    func items(in list: ShopList?) -> [ShopItem] {
+        (household?.items ?? []).filter { $0.list == list && !$0.isDeleted }
+    }
+
+    /// Lägger till på en lista; utan `list` hamnar varan på vardagslistan.
+    func addItem(_ rawName: String, ean: String? = nil, quantity: Quantity? = nil, list: ShopList? = nil) {
         guard let h = household else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        if let ex = (h.items ?? []).first(where: { matches($0.name, $0.ean, name, ean) }) {
+        if let ex = items(in: list).first(where: { matches($0.name, $0.ean, name, ean) }) {
             if ex.checked {
                 ex.checked = false
                 ex.checkedAt = nil
@@ -195,17 +215,45 @@ final class AppModel: ObservableObject {
             it.ean = ean
             it.quantity = quantity ?? .one
             it.created = Date()
-            it.fromBase = (h.baseItems ?? []).contains { same($0.name, name) }
+            it.fromBase = list == nil && (h.baseItems ?? []).contains { same($0.name, name) }
             it.household = h
+            it.list = list
         }
+        save()
+    }
+
+    // MARK: Extralistor
+
+    func createList(named rawName: String) -> ShopList? {
+        guard let h = household else { return nil }
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let l = ctx.insert(ShopList.self, into: h.objectID.persistentStore)
+        l.name = name
+        l.created = Date()
+        l.household = h
+        save()
+        return l
+    }
+
+    func rename(_ list: ShopList, to rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        list.name = name
+        save()
+    }
+
+    /// Listan är klar: den och dess varor tas bort.
+    func deleteList(_ list: ShopList) {
+        ctx.delete(list)   // varorna följer med (cascade)
         save()
     }
 
     func toggle(_ item: ShopItem) {
         item.checked.toggle()
         item.checkedAt = item.checked ? Date() : nil
-        // Bara avbockningar under en pågående runda räknas som köp.
-        if let r = activeRound {
+        // Bara avbockningar på vardagslistan under en pågående runda räknas som köp.
+        if let r = activeRound, item.list == nil {
             if item.checked { recordPurchase(of: item, round: r) } else { undoPurchase(of: item) }
         }
         save()
@@ -238,7 +286,7 @@ final class AppModel: ObservableObject {
         let now = Date()
         h.roundStart = now
         let cutoff = now.addingTimeInterval(-PurchaseHistory.tripWindow)
-        for it in h.items ?? [] where it.checked && !it.isDeleted {
+        for it in items(in: nil) where it.checked {
             guard let at = it.checkedAt, at > cutoff else { continue }
             let recorded = (h.purchases ?? []).contains { same($0.name, it.name) && ($0.date ?? .distantPast) >= at }
             if !recorded { recordPurchase(of: it, round: now, date: at) }
@@ -276,7 +324,10 @@ final class AppModel: ObservableObject {
     /// så de tar inte bort varandras.
     private func mergeDuplicateItems(in h: Household) {
         let open = (h.items ?? []).filter { !$0.checked && !$0.isDeleted }
-        let groups = Dictionary(grouping: open) { ($0.name ?? "").trimmingCharacters(in: .whitespaces).lowercased() }
+        let groups = Dictionary(grouping: open) {
+            "\($0.list?.objectID.uriRepresentation().absoluteString ?? "")|" +
+                ($0.name ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        }
         var changed = false
         for (_, dups) in groups where dups.count > 1 {
             let ids = dups.map { persistence.container.recordID(for: $0.objectID)?.recordName }
@@ -350,9 +401,9 @@ final class AppModel: ObservableObject {
     }
     func step(_ item: ShopItem, _ direction: Double) { item.quantity = item.quantity.stepped(direction); save() }
 
-    /// Oavbockad vara på listan med samma namn eller streckkod.
-    func openItem(named name: String?, ean: String?) -> ShopItem? {
-        (household?.items ?? []).first { !$0.checked && matches($0.name, $0.ean, name ?? "", ean) }
+    /// Oavbockad vara på listan (nil = vardagslistan) med samma namn eller streckkod.
+    func openItem(named name: String?, ean: String?, in list: ShopList? = nil) -> ShopItem? {
+        items(in: list).first { !$0.checked && matches($0.name, $0.ean, name ?? "", ean) }
     }
 
     // MARK: Produktkort
@@ -369,7 +420,7 @@ final class AppModel: ObservableObject {
         let oldName = base.name
         // Öppna varor på listan som kom från basvaran följer med vid namnbyte.
         if !same(oldName, e.name) {
-            for it in household?.items ?? [] where it.fromBase && !it.checked && same(it.name, oldName) {
+            for it in items(in: nil) where it.fromBase && !it.checked && same(it.name, oldName) {
                 it.name = e.name
             }
         }
@@ -388,15 +439,15 @@ final class AppModel: ObservableObject {
     }
     func delete(_ items: [ShopItem]) { items.forEach(ctx.delete); save() }
 
-    func clearChecked() {
-        delete((household?.items ?? []).filter(\.checked))
+    func clearChecked(in list: ShopList? = nil) {
+        delete(items(in: list).filter(\.checked))
     }
 
     /// Tar bort avbockade varor och lägger till alla basvaror som saknas. Returnerar antal tillagda.
     @discardableResult
     func newRound() -> Int {
         guard let h = household else { return 0 }
-        (h.items ?? []).filter(\.checked).forEach(ctx.delete)
+        items(in: nil).filter(\.checked).forEach(ctx.delete)
         let n = addMissingBase(to: h, from: Array(h.baseItems ?? []))
         save()
         return n
@@ -415,7 +466,7 @@ final class AppModel: ObservableObject {
     /// står varan redan på listan räknas det som en gång (intervallet börjar om).
     /// `dueBy`: varor som blir aktuella senast då tas med (standard: nu).
     private func addMissingBase(to h: Household, from bases: [BaseItem], now: Date = Date(), dueBy: Date? = nil) -> Int {
-        let open = (h.items ?? []).filter { !$0.checked && !$0.isDeleted }
+        let open = items(in: nil).filter { !$0.checked }
         var added = 0
         for (i, b) in bases.sorted(by: { ($0.name ?? "") < ($1.name ?? "") }).enumerated()
         where Schedule.isDue(b, now: dueBy ?? now) {
